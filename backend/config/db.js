@@ -1,18 +1,19 @@
-const mysql = require('mysql2/promise');
+const { Pool, types } = require('pg');
 require('dotenv').config();
 
-// Connection pool: reuses connections, faster than opening one per request
-const pool = mysql.createPool({
+// Match mysql2 behavior: numbers for DECIMAL/INT8 and 'YYYY-MM-DD' strings for DATE
+types.setTypeParser(1700, (val) => parseFloat(val));
+types.setTypeParser(20, (val) => parseInt(val, 10));
+types.setTypeParser(1082, (val) => val);
+
+const pool = new Pool({
   host: process.env.DB_HOST,
-  port: process.env.DB_PORT,
+  port: Number(process.env.DB_PORT) || 5432,
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
   database: process.env.DB_NAME,
-  ssl: process.env.DB_SSL === 'true' ? { minVersion: 'TLSv1.2' } : undefined,
-  waitForConnections: true,
-  connectionLimit: 10,
-  dateStrings: true,     // DATE comes back as 'YYYY-MM-DD' (no timezone shift)
-  decimalNumbers: true,  // DECIMAL comes back as number, not string
+  ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+  max: 10,
 });
 
 module.exports = pool;

@@ -129,22 +129,25 @@ function budgetLimit(spent, plan) {
 // Adds the categories, 6 months of transactions and this month's budgets for ONE user
 async function seedOne(userId, email, reset) {
   // 1) make sure the default categories exist
-  await pool.query('INSERT IGNORE INTO categories (user_id, name, type) VALUES ?', [
-    DEFAULT_CATEGORIES.map(([name, type]) => [userId, name, type]),
-  ]);
-  const [cats] = await pool.execute('SELECT category_id, name FROM categories WHERE user_id = ?', [userId]);
+  await pool.query(
+    `INSERT INTO categories (user_id, name, type)
+     SELECT $1, x.name, x.type FROM UNNEST($2::text[], $3::text[]) AS x(name, type)
+     ON CONFLICT (user_id, name, type) DO NOTHING`,
+    [userId, DEFAULT_CATEGORIES.map(([name]) => name), DEFAULT_CATEGORIES.map(([, type]) => type)]
+  );
+  const { rows: cats } = await pool.query('SELECT category_id, name FROM categories WHERE user_id = $1', [userId]);
   const idByName = Object.fromEntries(cats.map((c) => [c.name, c.category_id]));
 
   // 2) existing data?
-  const [[{ n }]] = await pool.execute('SELECT COUNT(*) AS n FROM transactions WHERE user_id = ?', [userId]);
+  const { rows: [{ n }] } = await pool.query('SELECT COUNT(*) AS n FROM transactions WHERE user_id = $1', [userId]);
   if (n > 0 && !reset) {
     console.log(`  This user already has ${n} transactions, so nothing was added.`);
     console.log(`  To replace them with the demo data run:  node seed.js ${email} --reset`);
     return false;
   }
   if (reset) {
-    await pool.execute('DELETE FROM budgets WHERE user_id = ?', [userId]);
-    await pool.execute('DELETE FROM transactions WHERE user_id = ?', [userId]);
+    await pool.query('DELETE FROM budgets WHERE user_id = $1', [userId]);
+    await pool.query('DELETE FROM transactions WHERE user_id = $1', [userId]);
     if (n > 0) console.log(`  Old data deleted (${n} transactions).`);
   }
 
@@ -152,17 +155,25 @@ async function seedOne(userId, email, reset) {
   const today = new Date();
   const plan = buildTransactions(today);
   await pool.query(
-    'INSERT INTO transactions (user_id, category_id, amount, description, transaction_date) VALUES ?',
-    [plan.map((t) => [userId, idByName[t.category], t.amount, t.description, t.date])]
+    `INSERT INTO transactions (user_id, category_id, amount, description, transaction_date)
+     SELECT $1, x.category_id, x.amount, x.description, x.transaction_date
+     FROM UNNEST($2::int[], $3::numeric[], $4::text[], $5::date[]) AS x(category_id, amount, description, transaction_date)`,
+    [
+      userId,
+      plan.map((t) => idByName[t.category]),
+      plan.map((t) => t.amount),
+      plan.map((t) => t.description),
+      plan.map((t) => t.date),
+    ]
   );
 
   // 4) budgets for this month, sized from the real spending
   const month = today.getMonth() + 1;
   const year = today.getFullYear();
-  const [spentRows] = await pool.execute(
+  const { rows: spentRows } = await pool.query(
     `SELECT c.name, SUM(t.amount) AS total
      FROM transactions t JOIN categories c ON c.category_id = t.category_id
-     WHERE t.user_id = ? AND YEAR(t.transaction_date) = ? AND MONTH(t.transaction_date) = ?
+     WHERE t.user_id = $1 AND EXTRACT(YEAR FROM t.transaction_date) = $2 AND EXTRACT(MONTH FROM t.transaction_date) = $3
      GROUP BY c.name`,
     [userId, year, month]
   );
@@ -177,8 +188,17 @@ async function seedOne(userId, email, reset) {
     console.log(`  Budget ${name.padEnd(14)} limit ${String(limit).padStart(6)}   used ${pct}%`);
   });
   await pool.query(
-    'INSERT IGNORE INTO budgets (user_id, category_id, monthly_limit, month, year) VALUES ?',
-    [budgetRows]
+    `INSERT INTO budgets (user_id, category_id, monthly_limit, month, year)
+     SELECT $1, x.category_id, x.monthly_limit, $3, $4
+     FROM UNNEST($2::int[], $5::numeric[]) AS x(category_id, monthly_limit)
+     ON CONFLICT (user_id, category_id, month, year) DO NOTHING`,
+    [
+      userId,
+      budgetRows.map((r) => r[1]),
+      month,
+      year,
+      budgetRows.map((r) => r[2]),
+    ]
   );
 
   console.log(`  Done: ${plan.length} transactions and ${budgetRows.length} budgets added.`);
@@ -191,7 +211,7 @@ async function main() {
   const all = args.includes('--all');
   const email = (args.find((a) => !a.startsWith('--')) || '').trim().toLowerCase();
 
-  const [users] = await pool.execute('SELECT user_id, name, email FROM users ORDER BY user_id');
+  const { rows: users } = await pool.query('SELECT user_id, name, email FROM users ORDER BY user_id');
 
   // node seed.js --all  -> every registered user
   if (all) {
@@ -226,11 +246,11 @@ async function main() {
     console.log(`\nUsing the existing user: ${found.name} <${email}>`);
   } else {
     const hash = await bcrypt.hash('demo12345', 10);
-    const [result] = await pool.execute(
-      'INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)',
+    const { rows } = await pool.query(
+      'INSERT INTO users (name, email, password_hash) VALUES ($1, $2, $3) RETURNING user_id',
       ['Demo User', email, hash]
     );
-    userId = result.insertId;
+    userId = rows[0].user_id;
     console.log(`\nNo user with that email existed, so a NEW user was created.`);
     console.log(`  Email: ${email}   Password: demo12345   (log in with these to see the data)`);
     if (users.length > 0) {

@@ -45,8 +45,8 @@ router.post('/', createRules, validate, async (req, res) => {
   const { category_id, monthly_limit, month, year } = req.body;
   try {
     // Budget is only for the user's own EXPENSE categories
-    const [cats] = await pool.execute(
-      'SELECT type FROM categories WHERE category_id = ? AND user_id = ?',
+    const { rows: cats } = await pool.query(
+      'SELECT type FROM categories WHERE category_id = $1 AND user_id = $2',
       [category_id, req.user.user_id]
     );
     if (cats.length === 0) {
@@ -56,14 +56,15 @@ router.post('/', createRules, validate, async (req, res) => {
       return res.status(400).json({ errors: ['Budgets are only for expense categories'] });
     }
 
-    const [result] = await pool.execute(
+    const { rows } = await pool.query(
       `INSERT INTO budgets (user_id, category_id, monthly_limit, month, year)
-       VALUES (?, ?, ?, ?, ?)`,
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING budget_id`,
       [req.user.user_id, category_id, monthly_limit, month, year]
     );
-    res.status(201).json({ budget_id: result.insertId });
+    res.status(201).json({ budget_id: rows[0].budget_id });
   } catch (err) {
-    if (err.code === 'ER_DUP_ENTRY') {
+    if (err.code === '23505') {
       return res.status(409).json({ errors: ['A budget for this category and month already exists'] });
     }
     console.error(err);
@@ -74,11 +75,11 @@ router.post('/', createRules, validate, async (req, res) => {
 // UPDATE: PUT /api/budgets/:id  (change the limit)
 router.put('/:id', [idRule, limitRule], validate, async (req, res) => {
   try {
-    const [result] = await pool.execute(
-      'UPDATE budgets SET monthly_limit = ? WHERE budget_id = ? AND user_id = ?',
+    const result = await pool.query(
+      'UPDATE budgets SET monthly_limit = $1 WHERE budget_id = $2 AND user_id = $3',
       [req.body.monthly_limit, req.params.id, req.user.user_id]
     );
-    if (result.affectedRows === 0) {
+    if (result.rowCount === 0) {
       return res.status(404).json({ errors: ['Budget not found'] });
     }
     res.json({ message: 'Budget updated' });
@@ -91,11 +92,11 @@ router.put('/:id', [idRule, limitRule], validate, async (req, res) => {
 // DELETE: DELETE /api/budgets/:id
 router.delete('/:id', [idRule], validate, async (req, res) => {
   try {
-    const [result] = await pool.execute(
-      'DELETE FROM budgets WHERE budget_id = ? AND user_id = ?',
+    const result = await pool.query(
+      'DELETE FROM budgets WHERE budget_id = $1 AND user_id = $2',
       [req.params.id, req.user.user_id]
     );
-    if (result.affectedRows === 0) {
+    if (result.rowCount === 0) {
       return res.status(404).json({ errors: ['Budget not found'] });
     }
     res.json({ message: 'Budget deleted' });

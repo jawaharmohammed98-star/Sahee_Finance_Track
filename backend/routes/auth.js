@@ -66,10 +66,9 @@ router.post('/register', registerLimit, registerRules, async (req, res) => {
   let conn;
 
   try {
-    conn = await pool.getConnection();
-    // Parameterized query (?) -> prevents SQL injection
-    const [existing] = await conn.execute(
-      'SELECT user_id FROM users WHERE email = ?',
+    conn = await pool.connect();
+    const { rows: existing } = await conn.query(
+      'SELECT user_id FROM users WHERE email = $1',
       [email]
     );
     if (existing.length > 0) {
@@ -79,30 +78,29 @@ router.post('/register', registerLimit, registerRules, async (req, res) => {
     const passwordHash = await bcrypt.hash(password, 10);
 
     // Transaction: user + default categories saved together, or not at all
-    await conn.beginTransaction();
+    await conn.query('BEGIN');
 
-    const [result] = await conn.execute(
-      'INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)',
+    const { rows: userRows } = await conn.query(
+      'INSERT INTO users (name, email, password_hash) VALUES ($1, $2, $3) RETURNING user_id',
       [name, email, passwordHash]
     );
-    const userId = result.insertId;
+    const userId = userRows[0].user_id;
 
-    const rows = DEFAULT_CATEGORIES.map(([n, t]) => [userId, n, t]);
     await conn.query(
-      'INSERT INTO categories (user_id, name, type) VALUES ?',
-      [rows]
+      'INSERT INTO categories (user_id, name, type) SELECT $1, x.name, x.type FROM UNNEST($2::text[], $3::text[]) AS x(name, type)',
+      [userId, DEFAULT_CATEGORIES.map(([n]) => n), DEFAULT_CATEGORIES.map(([, t]) => t)]
     );
 
-    await conn.commit();
+    await conn.query('COMMIT');
 
     res.status(201).json({
       token: signToken(userId, passwordHash),
       user: { user_id: userId, name, email },
     });
   } catch (err) {
-    if (conn) await conn.rollback();
+    if (conn) await conn.query('ROLLBACK');
     // two sign-ups with the same email at the same moment
-    if (err.code === 'ER_DUP_ENTRY') {
+    if (err.code === '23505') {
       return res.status(409).json({ errors: ['Email already registered'] });
     }
     console.error(err);
@@ -130,8 +128,8 @@ router.post('/login/send-otp', passwordLimit, loginRules, async (req, res) => {
   if (sendValidationErrors(req, res)) return;
   const email = req.body.email.trim().toLowerCase();
   try {
-    const [rows] = await pool.execute(
-      'SELECT user_id, name, email, password_hash FROM users WHERE email = ?', [email]
+    const { rows } = await pool.query(
+      'SELECT user_id, name, email, password_hash FROM users WHERE email = $1', [email]
     );
     const user = rows[0];
     const ok = user && (await bcrypt.compare(req.body.password, user.password_hash));
@@ -139,11 +137,13 @@ router.post('/login/send-otp', passwordLimit, loginRules, async (req, res) => {
 
     const otp = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
     const otpHash = await bcrypt.hash(otp, 8);
-    await pool.execute(
+    await pool.query(
       `INSERT INTO login_otps (user_id, otp_hash, expires_at, attempts)
-       VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE), 0)
-       ON DUPLICATE KEY UPDATE otp_hash = VALUES(otp_hash),
-         expires_at = VALUES(expires_at), attempts = 0`,
+       VALUES ($1, $2, (NOW() AT TIME ZONE 'UTC') + INTERVAL '10 minutes', 0)
+       ON CONFLICT (user_id) DO UPDATE
+       SET otp_hash = EXCLUDED.otp_hash,
+           expires_at = EXCLUDED.expires_at,
+           attempts = 0`,
       [user.user_id, otpHash]
     );
 
@@ -157,7 +157,7 @@ router.post('/login/send-otp', passwordLimit, loginRules, async (req, res) => {
         html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:24px;color:#222"><h2>Finora login verification</h2><p>Use this code to complete your login:</p><div style="font-size:32px;font-weight:700;letter-spacing:8px;padding:16px 0">${otp}</div><p>This code expires in 10 minutes. If you did not request it, ignore this email.</p></div>`,
       });
     } catch (mailErr) {
-      await pool.execute('DELETE FROM login_otps WHERE user_id = ?', [user.user_id]);
+      await pool.query('DELETE FROM login_otps WHERE user_id = $1', [user.user_id]);
       console.error('OTP email could not be sent:', mailErr.message);
       return res.status(503).json({ errors: ['Could not send verification email. Check the email settings and try again.'] });
     }
@@ -177,29 +177,30 @@ router.post('/login/verify-otp', passwordLimit, [
   if (sendValidationErrors(req, res)) return;
   const email = req.body.email.trim().toLowerCase();
   try {
-    const [rows] = await pool.execute(
+    const { rows } = await pool.query(
       `SELECT u.user_id, u.name, u.email, u.password_hash, u.avatar,
-              o.otp_hash, o.expires_at, o.attempts
+              o.otp_hash, o.expires_at, o.attempts,
+              (o.expires_at <= (NOW() AT TIME ZONE 'UTC')) AS is_expired
        FROM users u JOIN login_otps o ON o.user_id = u.user_id
-       WHERE u.email = ?`, [email]
+       WHERE u.email = $1`, [email]
     );
     const user = rows[0];
-    if (!user || new Date(`${user.expires_at}Z`).getTime() <= Date.now()) {
-      if (user) await pool.execute('DELETE FROM login_otps WHERE user_id = ?', [user.user_id]);
+    if (!user || user.is_expired) {
+      if (user) await pool.query('DELETE FROM login_otps WHERE user_id = $1', [user.user_id]);
       return res.status(400).json({ errors: ['OTP expired or not found. Please request a new code.'] });
     }
     if (user.attempts >= 5) {
-      await pool.execute('DELETE FROM login_otps WHERE user_id = ?', [user.user_id]);
+      await pool.query('DELETE FROM login_otps WHERE user_id = $1', [user.user_id]);
       return res.status(429).json({ errors: ['Too many incorrect OTP attempts. Request a new code.'] });
     }
     const passwordOk = await bcrypt.compare(req.body.password, user.password_hash);
     if (!passwordOk) return res.status(401).json({ errors: ['Invalid email or password'] });
     const otpOk = await bcrypt.compare(req.body.otp, user.otp_hash);
     if (!otpOk) {
-      await pool.execute('UPDATE login_otps SET attempts = attempts + 1 WHERE user_id = ?', [user.user_id]);
+      await pool.query('UPDATE login_otps SET attempts = attempts + 1 WHERE user_id = $1', [user.user_id]);
       return res.status(400).json({ errors: ['Incorrect OTP. Please try again.'] });
     }
-    await pool.execute('DELETE FROM login_otps WHERE user_id = ?', [user.user_id]);
+    await pool.query('DELETE FROM login_otps WHERE user_id = $1', [user.user_id]);
     res.json({
       token: signToken(user.user_id, user.password_hash),
       user: { user_id: user.user_id, name: user.name, email: user.email, avatar: user.avatar },
@@ -213,8 +214,8 @@ router.post('/login/verify-otp', passwordLimit, [
 // GET /api/auth/me  (protected: needs a valid token)
 router.get('/me', auth, async (req, res) => {
   try {
-    const [rows] = await pool.execute(
-      'SELECT user_id, name, email, avatar, created_at FROM users WHERE user_id = ?',
+    const { rows } = await pool.query(
+      'SELECT user_id, name, email, avatar, created_at FROM users WHERE user_id = $1',
       [req.user.user_id]
     );
     if (rows.length === 0) {
@@ -232,12 +233,12 @@ router.get('/me', auth, async (req, res) => {
 router.get('/stats', auth, async (req, res) => {
   try {
     const id = req.user.user_id;
-    const [rows] = await pool.execute(
+    const { rows } = await pool.query(
       `SELECT
-         (SELECT COUNT(*) FROM transactions WHERE user_id = ?) AS transactions,
-         (SELECT COUNT(*) FROM categories   WHERE user_id = ?) AS categories,
-         (SELECT COUNT(*) FROM budgets      WHERE user_id = ?) AS budgets`,
-      [id, id, id]
+         (SELECT COUNT(*) FROM transactions WHERE user_id = $1) AS transactions,
+         (SELECT COUNT(*) FROM categories   WHERE user_id = $1) AS categories,
+         (SELECT COUNT(*) FROM budgets      WHERE user_id = $1) AS budgets`,
+      [id]
     );
     res.json(rows[0]);
   } catch (err) {
@@ -260,12 +261,12 @@ router.put(
   async (req, res) => {
     if (sendValidationErrors(req, res)) return;
     try {
-      await pool.execute('UPDATE users SET name = ? WHERE user_id = ?', [
+      await pool.query('UPDATE users SET name = $1 WHERE user_id = $2', [
         req.body.name,
         req.user.user_id,
       ]);
-      const [rows] = await pool.execute(
-        'SELECT user_id, name, email FROM users WHERE user_id = ?',
+      const { rows } = await pool.query(
+        'SELECT user_id, name, email FROM users WHERE user_id = $1',
         [req.user.user_id]
       );
       res.json({ user: rows[0] });
@@ -295,8 +296,8 @@ router.put(
     if (sendValidationErrors(req, res)) return;
     const { currentPassword, newPassword } = req.body;
     try {
-      const [rows] = await pool.execute(
-        'SELECT password_hash FROM users WHERE user_id = ?',
+      const { rows } = await pool.query(
+        'SELECT password_hash FROM users WHERE user_id = $1',
         [req.user.user_id]
       );
       if (rows.length === 0) {
@@ -307,7 +308,7 @@ router.put(
         return res.status(400).json({ errors: ['Current password is incorrect'] });
       }
       const hash = await bcrypt.hash(newPassword, 10);
-      await pool.execute('UPDATE users SET password_hash = ? WHERE user_id = ?', [
+      await pool.query('UPDATE users SET password_hash = $1 WHERE user_id = $2', [
         hash,
         req.user.user_id,
       ]);
@@ -330,8 +331,8 @@ router.delete(
   async (req, res) => {
     if (sendValidationErrors(req, res)) return;
     try {
-      const [rows] = await pool.execute(
-        'SELECT password_hash FROM users WHERE user_id = ?',
+      const { rows } = await pool.query(
+        'SELECT password_hash FROM users WHERE user_id = $1',
         [req.user.user_id]
       );
       if (rows.length === 0) {
@@ -342,14 +343,14 @@ router.delete(
         return res.status(400).json({ errors: ['Password is incorrect'] });
       }
       // Transactions go first: they block the deletion of their categories (ON DELETE RESTRICT)
-      const conn = await pool.getConnection();
+      const conn = await pool.connect();
       try {
-        await conn.beginTransaction();
-        await conn.execute('DELETE FROM transactions WHERE user_id = ?', [req.user.user_id]);
-        await conn.execute('DELETE FROM users WHERE user_id = ?', [req.user.user_id]);
-        await conn.commit();
+        await conn.query('BEGIN');
+        await conn.query('DELETE FROM transactions WHERE user_id = $1', [req.user.user_id]);
+        await conn.query('DELETE FROM users WHERE user_id = $1', [req.user.user_id]);
+        await conn.query('COMMIT');
       } catch (err) {
-        await conn.rollback();
+        await conn.query('ROLLBACK');
         throw err;
       } finally {
         conn.release();
@@ -385,7 +386,7 @@ router.put(
   async (req, res) => {
     if (sendValidationErrors(req, res)) return;
     try {
-      await pool.execute('UPDATE users SET avatar = ? WHERE user_id = ?', [
+      await pool.query('UPDATE users SET avatar = $1 WHERE user_id = $2', [
         req.body.avatar,
         req.user.user_id,
       ]);
@@ -400,7 +401,7 @@ router.put(
 // DELETE /api/auth/avatar  (remove the photo)
 router.delete('/avatar', auth, async (req, res) => {
   try {
-    await pool.execute('UPDATE users SET avatar = NULL WHERE user_id = ?', [
+    await pool.query('UPDATE users SET avatar = NULL WHERE user_id = $1', [
       req.user.user_id,
     ]);
     res.json({ message: 'Photo removed' });

@@ -53,11 +53,11 @@ router.get(
       const totals = await totalsBetween(userId, fmt(start), fmt(today));
       const previous = await totalsBetween(userId, fmt(shiftMonths(start, -length)), fmt(shiftMonths(today, -length)));
 
-      const [days] = await pool.execute(
+      const { rows: days } = await pool.query(
         `SELECT t.transaction_date AS d, SUM(t.amount) AS total
          FROM transactions t
          JOIN categories c ON c.category_id = t.category_id
-         WHERE t.user_id = ? AND c.type = 'expense' AND t.transaction_date >= ? AND t.transaction_date <= ?
+         WHERE t.user_id = $1 AND c.type = 'expense' AND t.transaction_date >= $2 AND t.transaction_date <= $3
          GROUP BY t.transaction_date`,
         [userId, fmt(start), fmt(today)]
       );
@@ -67,11 +67,11 @@ router.get(
         if (slot) slot.total += Number(row.total);
       });
 
-      const [categories] = await pool.execute(
+      const { rows: categories } = await pool.query(
         `SELECT c.name AS category, SUM(t.amount) AS total
          FROM transactions t
          JOIN categories c ON c.category_id = t.category_id
-         WHERE t.user_id = ? AND c.type = 'expense' AND t.transaction_date >= ? AND t.transaction_date <= ?
+         WHERE t.user_id = $1 AND c.type = 'expense' AND t.transaction_date >= $2 AND t.transaction_date <= $3
          GROUP BY c.category_id, c.name
          ORDER BY total DESC`,
         [userId, fmt(start), fmt(today)]

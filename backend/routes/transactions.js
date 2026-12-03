@@ -41,8 +41,8 @@ const filterRules = [
 
 // A user may only use their OWN categories
 async function ownsCategory(categoryId, userId) {
-  const [rows] = await pool.execute(
-    'SELECT 1 FROM categories WHERE category_id = ? AND user_id = ?',
+  const { rows } = await pool.query(
+    'SELECT 1 FROM categories WHERE category_id = $1 AND user_id = $2',
     [categoryId, userId]
   );
   return rows.length > 0;
@@ -56,19 +56,19 @@ router.get('/', filterRules, validate, async (req, res) => {
              c.category_id, c.name AS category, c.type
       FROM transactions t
       JOIN categories c ON c.category_id = t.category_id
-      WHERE t.user_id = ?`;
+      WHERE t.user_id = $1`;
     const params = [req.user.user_id];
 
     const { from, to, type, category_id, search } = req.query;
-    if (from) { sql += ' AND t.transaction_date >= ?'; params.push(from); }
-    if (to) { sql += ' AND t.transaction_date <= ?'; params.push(to); }
-    if (type) { sql += ' AND c.type = ?'; params.push(type); }
-    if (category_id) { sql += ' AND t.category_id = ?'; params.push(category_id); }
-    if (search) { sql += ' AND t.description LIKE ?'; params.push(`%${search.replace(/[\\%_]/g, '\\$&')}%`); } // % and _ are searched literally
+    if (from) { params.push(from); sql += ` AND t.transaction_date >= $${params.length}`; }
+    if (to) { params.push(to); sql += ` AND t.transaction_date <= $${params.length}`; }
+    if (type) { params.push(type); sql += ` AND c.type = $${params.length}`; }
+    if (category_id) { params.push(category_id); sql += ` AND t.category_id = $${params.length}`; }
+    if (search) { params.push(`%${search.replace(/[\\%_]/g, '\\$&')}%`); sql += ` AND t.description ILIKE $${params.length} ESCAPE '\\'`; }
 
     sql += ' ORDER BY t.transaction_date DESC, t.transaction_id DESC LIMIT 500';
 
-    const [rows] = await pool.execute(sql, params);
+    const { rows } = await pool.query(sql, params);
     res.json(rows);
   } catch (err) {
     console.error(err);
@@ -79,12 +79,12 @@ router.get('/', filterRules, validate, async (req, res) => {
 // READ (one): GET /api/transactions/:id
 router.get('/:id', [idRule], validate, async (req, res) => {
   try {
-    const [rows] = await pool.execute(
+    const { rows } = await pool.query(
       `SELECT t.transaction_id, t.amount, t.description, t.transaction_date,
               c.category_id, c.name AS category, c.type
        FROM transactions t
        JOIN categories c ON c.category_id = t.category_id
-       WHERE t.transaction_id = ? AND t.user_id = ?`,
+       WHERE t.transaction_id = $1 AND t.user_id = $2`,
       [req.params.id, req.user.user_id]
     );
     if (rows.length === 0) {
@@ -104,12 +104,13 @@ router.post('/', txRules, validate, async (req, res) => {
     if (!(await ownsCategory(category_id, req.user.user_id))) {
       return res.status(400).json({ errors: ['Invalid category'] });
     }
-    const [result] = await pool.execute(
+    const { rows } = await pool.query(
       `INSERT INTO transactions (user_id, category_id, amount, description, transaction_date)
-       VALUES (?, ?, ?, ?, ?)`,
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING transaction_id`,
       [req.user.user_id, category_id, amount, description || null, transaction_date]
     );
-    res.status(201).json({ transaction_id: result.insertId });
+    res.status(201).json({ transaction_id: rows[0].transaction_id });
   } catch (err) {
     console.error(err);
     res.status(500).json({ errors: ['Server error'] });
@@ -123,14 +124,14 @@ router.put('/:id', [idRule, ...txRules], validate, async (req, res) => {
     if (!(await ownsCategory(category_id, req.user.user_id))) {
       return res.status(400).json({ errors: ['Invalid category'] });
     }
-    const [result] = await pool.execute(
+    const result = await pool.query(
       `UPDATE transactions
-       SET category_id = ?, amount = ?, description = ?, transaction_date = ?
-       WHERE transaction_id = ? AND user_id = ?`,
+       SET category_id = $1, amount = $2, description = $3, transaction_date = $4
+       WHERE transaction_id = $5 AND user_id = $6`,
       [category_id, amount, description || null, transaction_date,
        req.params.id, req.user.user_id]
     );
-    if (result.affectedRows === 0) {
+    if (result.rowCount === 0) {
       return res.status(404).json({ errors: ['Transaction not found'] });
     }
     res.json({ message: 'Transaction updated' });
@@ -143,11 +144,11 @@ router.put('/:id', [idRule, ...txRules], validate, async (req, res) => {
 // DELETE: DELETE /api/transactions/:id
 router.delete('/:id', [idRule], validate, async (req, res) => {
   try {
-    const [result] = await pool.execute(
-      'DELETE FROM transactions WHERE transaction_id = ? AND user_id = ?',
+    const result = await pool.query(
+      'DELETE FROM transactions WHERE transaction_id = $1 AND user_id = $2',
       [req.params.id, req.user.user_id]
     );
-    if (result.affectedRows === 0) {
+    if (result.rowCount === 0) {
       return res.status(404).json({ errors: ['Transaction not found'] });
     }
     res.json({ message: 'Transaction deleted' });

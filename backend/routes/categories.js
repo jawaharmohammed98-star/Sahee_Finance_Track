@@ -30,16 +30,16 @@ router.get('/', async (req, res) => {
       FROM categories c
       LEFT JOIN transactions t
              ON t.category_id = c.category_id AND t.user_id = c.user_id
-      WHERE c.user_id = ?`;
+      WHERE c.user_id = $1`;
     const params = [req.user.user_id];
 
     if (req.query.type === 'income' || req.query.type === 'expense') {
-      sql += ' AND c.type = ?';
       params.push(req.query.type);
+      sql += ` AND c.type = $${params.length}`;
     }
     sql += ' GROUP BY c.category_id, c.name, c.type ORDER BY c.type, c.name';
 
-    const [rows] = await pool.execute(sql, params);
+    const { rows } = await pool.query(sql, params);
     res.json(rows.map((r) => ({ ...r, tx_count: Number(r.tx_count), total: Number(r.total) })));
   } catch (err) {
     console.error(err);
@@ -51,13 +51,13 @@ router.get('/', async (req, res) => {
 router.post('/', [nameRule, typeRule], validate, async (req, res) => {
   const { name, type } = req.body;
   try {
-    const [result] = await pool.execute(
-      'INSERT INTO categories (user_id, name, type) VALUES (?, ?, ?)',
+    const { rows } = await pool.query(
+      'INSERT INTO categories (user_id, name, type) VALUES ($1, $2, $3) RETURNING category_id',
       [req.user.user_id, name, type]
     );
-    res.status(201).json({ category_id: result.insertId, name, type });
+    res.status(201).json({ category_id: rows[0].category_id, name, type });
   } catch (err) {
-    if (err.code === 'ER_DUP_ENTRY') {
+    if (err.code === '23505') {
       return res.status(409).json({ errors: ['Category already exists'] });
     }
     console.error(err);
@@ -68,16 +68,16 @@ router.post('/', [nameRule, typeRule], validate, async (req, res) => {
 // UPDATE: PUT /api/categories/:id  (name only, so old transactions keep their meaning)
 router.put('/:id', [idRule, nameRule], validate, async (req, res) => {
   try {
-    const [result] = await pool.execute(
-      'UPDATE categories SET name = ? WHERE category_id = ? AND user_id = ?',
+    const result = await pool.query(
+      'UPDATE categories SET name = $1 WHERE category_id = $2 AND user_id = $3',
       [req.body.name, req.params.id, req.user.user_id]
     );
-    if (result.affectedRows === 0) {
+    if (result.rowCount === 0) {
       return res.status(404).json({ errors: ['Category not found'] });
     }
     res.json({ message: 'Category updated' });
   } catch (err) {
-    if (err.code === 'ER_DUP_ENTRY') {
+    if (err.code === '23505') {
       return res.status(409).json({ errors: ['Category already exists'] });
     }
     console.error(err);
@@ -88,17 +88,17 @@ router.put('/:id', [idRule, nameRule], validate, async (req, res) => {
 // DELETE: DELETE /api/categories/:id
 router.delete('/:id', [idRule], validate, async (req, res) => {
   try {
-    const [result] = await pool.execute(
-      'DELETE FROM categories WHERE category_id = ? AND user_id = ?',
+    const result = await pool.query(
+      'DELETE FROM categories WHERE category_id = $1 AND user_id = $2',
       [req.params.id, req.user.user_id]
     );
-    if (result.affectedRows === 0) {
+    if (result.rowCount === 0) {
       return res.status(404).json({ errors: ['Category not found'] });
     }
     res.json({ message: 'Category deleted' });
   } catch (err) {
     // FK RESTRICT: category still has transactions
-    if (err.code === 'ER_ROW_IS_REFERENCED_2') {
+    if (err.code === '23503') {
       return res.status(409).json({
         errors: ['This category has transactions. Delete them first.'],
       });

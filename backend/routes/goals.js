@@ -23,15 +23,15 @@ const rules = [
 
 const fail = (res, err) => {
   console.error(err);
-  const message = err.code === 'ER_NO_SUCH_TABLE' ? 'Goals table is missing. Import database/add_goals.sql.' : 'Server error';
+  const message = err.code === '42P01' ? 'Goals table is missing. Import database/finance_tracker_pg.sql.' : 'Server error';
   res.status(500).json({ errors: [message] });
 };
 const notFound = (res) => res.status(404).json({ errors: ['Goal not found'] });
 
 router.get('/', async (req, res) => {
   try {
-    const [rows] = await pool.execute(
-      'SELECT goal_id, name, target, saved, image FROM goals WHERE user_id = ? ORDER BY goal_id',
+    const { rows } = await pool.query(
+      'SELECT goal_id, name, target, saved, image FROM goals WHERE user_id = $1 ORDER BY goal_id',
       [req.user.user_id]
     );
     res.json(rows.map((r) => ({ ...r, target: Number(r.target), saved: Number(r.saved) })));
@@ -43,11 +43,11 @@ router.get('/', async (req, res) => {
 router.post('/', rules, validate, async (req, res) => {
   const { name, target, saved, image } = req.body;
   try {
-    const [result] = await pool.execute(
-      'INSERT INTO goals (user_id, name, target, saved, image) VALUES (?, ?, ?, ?, ?)',
+    const { rows } = await pool.query(
+      'INSERT INTO goals (user_id, name, target, saved, image) VALUES ($1, $2, $3, $4, $5) RETURNING goal_id',
       [req.user.user_id, name, target, saved, image || null]
     );
-    res.status(201).json({ goal_id: result.insertId });
+    res.status(201).json({ goal_id: rows[0].goal_id });
   } catch (err) {
     fail(res, err);
   }
@@ -56,11 +56,11 @@ router.post('/', rules, validate, async (req, res) => {
 router.put('/:id', [idRule, ...rules], validate, async (req, res) => {
   const { name, target, saved, image } = req.body;
   try {
-    const [result] = await pool.execute(
-      'UPDATE goals SET name = ?, target = ?, saved = ?, image = ? WHERE goal_id = ? AND user_id = ?',
+    const result = await pool.query(
+      'UPDATE goals SET name = $1, target = $2, saved = $3, image = $4 WHERE goal_id = $5 AND user_id = $6',
       [name, target, saved, image || null, req.params.id, req.user.user_id]
     );
-    if (result.affectedRows === 0) return notFound(res);
+    if (result.rowCount === 0) return notFound(res);
     res.json({ message: 'Goal updated' });
   } catch (err) {
     fail(res, err);
@@ -74,11 +74,11 @@ router.post(
   validate,
   async (req, res) => {
     try {
-      const [result] = await pool.execute(
-        'UPDATE goals SET saved = LEAST(saved + ?, ?) WHERE goal_id = ? AND user_id = ?',
+      const result = await pool.query(
+        'UPDATE goals SET saved = LEAST(saved + $1, $2) WHERE goal_id = $3 AND user_id = $4',
         [req.body.amount, MAX, req.params.id, req.user.user_id]
       );
-      if (result.affectedRows === 0) return notFound(res);
+      if (result.rowCount === 0) return notFound(res);
       res.json({ message: 'Money added' });
     } catch (err) {
       fail(res, err);
@@ -88,8 +88,8 @@ router.post(
 
 router.delete('/:id', [idRule], validate, async (req, res) => {
   try {
-    const [result] = await pool.execute('DELETE FROM goals WHERE goal_id = ? AND user_id = ?', [req.params.id, req.user.user_id]);
-    if (result.affectedRows === 0) return notFound(res);
+    const result = await pool.query('DELETE FROM goals WHERE goal_id = $1 AND user_id = $2', [req.params.id, req.user.user_id]);
+    if (result.rowCount === 0) return notFound(res);
     res.json({ message: 'Goal deleted' });
   } catch (err) {
     fail(res, err);

@@ -30,11 +30,11 @@ router.get(
       const year = Number(req.query.year) || now.getFullYear();
 
       // 1) Totals for the month (income, expense, balance) -> summary cards
-      const [totalRows] = await pool.execute(
+      const { rows: totalRows } = await pool.query(
         `SELECT c.type, COALESCE(SUM(t.amount), 0) AS total
          FROM transactions t
          JOIN categories c ON c.category_id = t.category_id
-         WHERE t.user_id = ? AND YEAR(t.transaction_date) = ? AND MONTH(t.transaction_date) = ?
+         WHERE t.user_id = $1 AND EXTRACT(YEAR FROM t.transaction_date) = $2 AND EXTRACT(MONTH FROM t.transaction_date) = $3
          GROUP BY c.type`,
         [userId, year, month]
       );
@@ -46,12 +46,12 @@ router.get(
       });
 
       // 2) Expense per category -> pie / doughnut chart
-      const [byCategory] = await pool.execute(
+      const { rows: byCategory } = await pool.query(
         `SELECT c.name AS category, SUM(t.amount) AS total
          FROM transactions t
          JOIN categories c ON c.category_id = t.category_id
-         WHERE t.user_id = ? AND c.type = 'expense'
-           AND YEAR(t.transaction_date) = ? AND MONTH(t.transaction_date) = ?
+         WHERE t.user_id = $1 AND c.type = 'expense'
+           AND EXTRACT(YEAR FROM t.transaction_date) = $2 AND EXTRACT(MONTH FROM t.transaction_date) = $3
          GROUP BY c.category_id, c.name
          ORDER BY total DESC`,
         [userId, year, month]
@@ -64,11 +64,11 @@ router.get(
       const nextMonth = new Date(year, month, 1);
       const endDate = `${nextMonth.getFullYear()}-${pad(nextMonth.getMonth() + 1)}-01`;
 
-      const [trendRows] = await pool.execute(
-        `SELECT DATE_FORMAT(t.transaction_date, '%Y-%m') AS ym, c.type, SUM(t.amount) AS total
+      const { rows: trendRows } = await pool.query(
+        `SELECT TO_CHAR(t.transaction_date, 'YYYY-MM') AS ym, c.type, SUM(t.amount) AS total
          FROM transactions t
          JOIN categories c ON c.category_id = t.category_id
-         WHERE t.user_id = ? AND t.transaction_date >= ? AND t.transaction_date < ?
+         WHERE t.user_id = $1 AND t.transaction_date >= $2 AND t.transaction_date < $3
          GROUP BY ym, c.type`,
         [userId, startDate, endDate]
       );
@@ -90,12 +90,12 @@ router.get(
       const alerts = budgets.filter((b) => b.percent_used >= 80);
 
       // 5) Latest 5 transactions (all time) -> "Recent transactions" card
-      const [recent] = await pool.execute(
+      const { rows: recent } = await pool.query(
         `SELECT t.transaction_id, t.amount, t.description, t.transaction_date,
                 c.name AS category, c.type
          FROM transactions t
          JOIN categories c ON c.category_id = t.category_id
-         WHERE t.user_id = ?
+         WHERE t.user_id = $1
          ORDER BY t.transaction_date DESC, t.transaction_id DESC
          LIMIT 5`,
         [userId]
@@ -106,11 +106,11 @@ router.get(
       const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
       const dayOffset = (n) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - n);
 
-      const [weekRows] = await pool.execute(
+      const { rows: weekRows } = await pool.query(
         `SELECT t.transaction_date AS d, c.type, SUM(t.amount) AS total
          FROM transactions t
          JOIN categories c ON c.category_id = t.category_id
-         WHERE t.user_id = ? AND t.transaction_date >= ? AND t.transaction_date <= ?
+         WHERE t.user_id = $1 AND t.transaction_date >= $2 AND t.transaction_date <= $3
          GROUP BY t.transaction_date, c.type`,
         [userId, fmt(dayOffset(6)), fmt(today)]
       );

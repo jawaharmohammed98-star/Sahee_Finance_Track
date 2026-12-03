@@ -10,11 +10,11 @@ const shiftMonths = (d, n) => {
 };
 
 async function totalsBetween(userId, from, to) {
-  const [rows] = await pool.execute(
+  const { rows } = await pool.query(
     `SELECT c.type, SUM(t.amount) AS total
      FROM transactions t
      JOIN categories c ON c.category_id = t.category_id
-     WHERE t.user_id = ? AND t.transaction_date >= ? AND t.transaction_date <= ?
+     WHERE t.user_id = $1 AND t.transaction_date >= $2 AND t.transaction_date <= $3
      GROUP BY c.type`,
     [userId, from, to]
   );

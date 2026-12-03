@@ -19,7 +19,7 @@ module.exports = async (req, res, next) => {
   }
 
   try {
-    const [rows] = await pool.execute('SELECT password_hash FROM users WHERE user_id = ?', [decoded.user_id]);
+    const { rows } = await pool.query('SELECT password_hash FROM users WHERE user_id = $1', [decoded.user_id]);
     if (rows.length === 0 || decoded.stamp !== passwordStamp(rows[0].password_hash)) {
       return res.status(401).json({ errors: ['Session expired. Please log in again.'] });
     }
