@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { notify } from './utils/toast';
 
-const api = axios.create({ baseURL: '/api' });
+const api = axios.create({ baseURL: import.meta.env.VITE_API_URL || '/api' });
 
 // Attach the JWT token to every request automatically
 api.interceptors.request.use((config) => {
